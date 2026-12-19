@@ -366,8 +366,8 @@ namespace nodetool
   template<class t_payload_net_handler>
   bool node_server<t_payload_net_handler>::is_host_limit(const epee::net_utils::network_address &address)
   {
-    const network_zone& zone = m_network_zones.at(address.get_zone());
-    if (zone.m_current_number_of_in_peers >= zone.m_config.m_net_config.max_in_connection_count) // in peers limit
+    network_zone& zone = m_network_zones.at(address.get_zone());
+    if (zone.m_net_server.get_config_object().get_in_connections_count() >= zone.m_config.m_net_config.max_in_connection_count) // in peers limit
     {
       MWARNING("Exceeded max incoming connections, so dropping this one.");
       return true;
@@ -1482,6 +1482,9 @@ namespace nodetool
           hsh_result = false;
           return;
         }
+
+        // connection cannot close until this handler returns
+        zone.m_notifier.on_handshake_complete(context.m_connection_id, context.m_is_income, (rsp.node_data.support_flags & P2P_SUPPORT_FLAG_TX_RELAY_V2));
         LOG_INFO_CC(context, "New connection handshaked, pruning seed " << epee::string_tools::to_string_hex(context.m_pruning_seed));
         LOG_DEBUG_CC(context, " COMMAND_HANDSHAKE INVOKED OK");
       }else
@@ -1721,7 +1724,6 @@ namespace nodetool
     ape.first_seen = first_seen_stamp ? first_seen_stamp : time(nullptr);
 
     zone.m_peerlist.append_with_peer_anchor(ape);
-    zone.m_notifier.on_handshake_complete(con->m_connection_id, con->m_is_income, (con->support_flags & P2P_SUPPORT_FLAG_TX_RELAY_V2));
     zone.m_notifier.new_out_connection();
 
     LOG_DEBUG_CC(*con, "CONNECTION HANDSHAKED OK.");
@@ -2045,7 +2047,7 @@ namespace nodetool
       peer.adr = seeds[index];
       if (is_peer_used(peer))
         already_connected = true;
-      else if (!is_addr_recently_failed(peer.adr, P2P_FAILED_SEED_ADDR_FORGET_SECONDS) && try_to_connect_and_handshake_with_new_peer(peer.adr, true))
+      else if (is_remote_host_allowed(peer.adr) && !is_addr_recently_failed(peer.adr, P2P_FAILED_SEED_ADDR_FORGET_SECONDS) && try_to_connect_and_handshake_with_new_peer(peer.adr, true))
         return true;
 
       if (++index == seeds.size())
