@@ -70,6 +70,7 @@ using namespace epee;
 #define RESTRICTED_SPENT_KEY_IMAGES_COUNT 5000
 #define RESTRICTED_BLOCK_COUNT 1000
 #define RESTRICTED_OUTPUT_HISTOGRAM_AMOUNTS_COUNT 100
+#define RESTRICTED_BLOCKS_BY_HEIGHT_COUNT 500
 
 static constexpr size_t GET_BLOCKS_BIN_MAX_ADDED_POOL_TX_BODIES = 20000;
 
@@ -553,7 +554,7 @@ namespace cryptonote
     RPC_TRACKER(get_blocks_by_height);
 
     const bool restricted = m_restricted && ctx;
-    if (restricted && req.heights.size() > RESTRICTED_BLOCK_COUNT)
+    if (restricted && req.heights.size() > RESTRICTED_BLOCKS_BY_HEIGHT_COUNT)
     {
       res.status = "Too many blocks requested in restricted mode";
       return true;
@@ -2921,7 +2922,12 @@ namespace cryptonote
       NOTIFY_NEW_TRANSACTIONS::request r;
       r.txs.push_back(std::move(txblob));
       const auto tx_relay = broadcasted ? relay_method::fluff : relay_method::local;
-      m_core.get_protocol()->relay_transactions(r, {txid}, boost::uuids::nil_uuid(), epee::net_utils::zone::invalid, tx_relay);
+      if (!m_core.get_protocol()->relay_transactions(r, {txid}, boost::uuids::nil_uuid(), epee::net_utils::zone::invalid, tx_relay))
+      {
+        if (!res.status.empty()) res.status += ", ";
+        res.status += std::string("transaction not relayed: ") + str;
+        failed = true;
+      }
       //TODO: make sure that tx has reached other nodes here, probably wait to receive reflections from other nodes
     }
 
