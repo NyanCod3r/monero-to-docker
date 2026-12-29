@@ -46,13 +46,12 @@
 #include <boost/filesystem.hpp>
 
 #ifdef __APPLE__
-  #include <sys/times.h>
-  #include <IOKit/IOKitLib.h>
-  #include <IOKit/ps/IOPSKeys.h>
-  #include <IOKit/ps/IOPowerSources.h>
-  #include <mach/mach_host.h>
-  #include <AvailabilityMacros.h>
   #include <TargetConditionals.h>
+  #include <sys/times.h>
+  #include <mach/mach_host.h>
+  #if TARGET_OS_OSX
+    #include <IOKit/ps/IOPowerSources.h>
+  #endif
 #elif defined(__linux__)
   #include <unistd.h>
   #include <sys/resource.h>
@@ -247,7 +246,7 @@ namespace cryptonote
     MGINFO("Mining autodetection: " << m_threads_autodetect.size() << " threads: " << hs << " H/s");
 
     // when we don't increase by at least 2%, stop, otherwise check next
-    // if N and N+1 have mostly the same hash rate, we want to "lighter" one
+    // if N and N+1 have mostly the same hash rate, we want the "lighter" one
     bool found = false;
     if (m_threads_autodetect.size() > 1)
     {
@@ -981,12 +980,12 @@ namespace cryptonote
         return boost::logic::tribool(power_status.ACLineStatus != 1);
     	}
 
-    #elif defined(__APPLE__) 
-      
-      #if TARGET_OS_MAC && (!defined(MAC_OS_X_VERSION_MIN_REQUIRED) || MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_7)
+    #elif defined(__APPLE__)
+
+      #if TARGET_OS_OSX
         return boost::logic::tribool(IOPSGetTimeRemainingEstimate() != kIOPSTimeRemainingUnlimited);
       #else
-        // iOS or OSX <10.7
+        // IOKit power source APIs are only available on macOS
         return boost::logic::tribool(boost::logic::indeterminate);
       #endif
 
@@ -1049,7 +1048,6 @@ namespace cryptonote
                   }
 
                   // Possible status are Charging, Full, Discharging, Not Charging, and Unknown
-                  // We are only need to handle negative states right now
                   std::string power_supply_status;
                   std::getline(power_supply_status_stream, power_supply_status);
                   if (boost::starts_with(power_supply_status, "Charging") || boost::starts_with(power_supply_status, "Full"))

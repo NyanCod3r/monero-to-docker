@@ -63,6 +63,7 @@ using namespace epee;
 #include "rpc/core_rpc_server_commands_defs.h"
 #include "rpc/core_rpc_server_error_codes.h"
 #include "misc_language.h"
+#include "scope_guard.h"
 #include "cryptonote_basic/cryptonote_basic_impl.h"
 #include "multisig/multisig.h"
 #include "multisig/multisig_account.h"
@@ -290,7 +291,7 @@ struct options {
   const command_line::arg_descriptor<bool> allow_mismatched_daemon_version = {"allow-mismatched-daemon-version", tools::wallet2::tr("Allow communicating with a daemon that uses a different version"), false};
 };
 
-void do_prepare_file_names(const std::string& file_path, std::string& keys_file, std::string& wallet_file, std::string &mms_file)
+void do_prepare_file_names(const std::string& file_path, std::string& keys_file, std::string& wallet_file)
 {
   keys_file = file_path;
   wallet_file = file_path;
@@ -301,7 +302,6 @@ void do_prepare_file_names(const std::string& file_path, std::string& keys_file,
   {//provided wallet file name
     keys_file += ".keys";
   }
-  mms_file = file_path + ".mms";
 }
 
 // 2021 fee maxima at reward MONEY_SUPPLY >> 19 and Mnw = Mlw = 300000,
@@ -520,7 +520,6 @@ std::unique_ptr<tools::wallet2> make_basic(const boost::program_options::variabl
   }
   boost::filesystem::path ringdb_path = command_line::get_arg(vm, opts.shared_ringdb_dir);
   wallet->set_ring_database(ringdb_path.string());
-  wallet->get_message_store().set_options(vm);
   wallet->device_name(device_name);
   wallet->device_derivation_path(device_derivation_path);
 
@@ -1051,6 +1050,12 @@ bool get_pruned_tx(const cryptonote::COMMAND_RPC_GET_TRANSACTIONS::entry &entry,
   return false;
 }
 
+void check_output_indices(const cryptonote::transaction &tx, const std::vector<uint64_t> &o_indices)
+{
+  THROW_WALLET_EXCEPTION_IF(tx.vout.size() != o_indices.size(), tools::error::wallet_internal_error,
+      "Expected " + std::to_string(tx.vout.size()) + " output indices, got " + std::to_string(o_indices.size()));
+}
+
 // Given M (threshold) and N (total), calculate the number of private multisig keys each
 // signer should have. This value is equal to (N - 1) choose (N - M)
 // Prereq: M >= 1 && N >= M && N <= config::MULTISIG_MAX_SIGNERS
@@ -1314,8 +1319,6 @@ wallet2::wallet2(network_type nettype, uint64_t kdf_rounds, bool unattended, std
   m_account_public_address{crypto::null_pkey, crypto::null_pkey},
   m_subaddress_lookahead_major(SUBADDRESS_LOOKAHEAD_MAJOR),
   m_subaddress_lookahead_minor(SUBADDRESS_LOOKAHEAD_MINOR),
-  m_original_keys_available(false),
-  m_message_store(http_client_factory->create()),
   m_key_device_type(hw::device::device_type::SOFTWARE),
   m_ring_history_saved(true),
   m_ringdb(),
@@ -1398,7 +1401,6 @@ void wallet2::init_options(boost::program_options::options_description& desc_par
   command_line::add_arg(desc_params, opts.stagenet);
   command_line::add_arg(desc_params, opts.shared_ringdb_dir);
   command_line::add_arg(desc_params, opts.kdf_rounds);
-  mms::message_store::init_options(desc_params);
   command_line::add_arg(desc_params, opts.hw_device);
   command_line::add_arg(desc_params, opts.hw_device_derivation_path);
   command_line::add_arg(desc_params, opts.tx_notify);
@@ -1855,6 +1857,8 @@ wallet2::tx_entry_data wallet2::get_tx_entries(const std::unordered_set<crypto::
       crypto::hash tx_hash;
       THROW_WALLET_EXCEPTION_IF(!get_pruned_tx(tx_info, tx, tx_hash), error::wallet_internal_error, "Failed to get transaction from daemon");
       THROW_WALLET_EXCEPTION_IF(tx_hash != *expected_txid, error::wallet_internal_error, "Failed to get the right transaction from daemon");
+      if (!tx_info.in_pool)
+        check_output_indices(tx, tx_info.output_indices);
       ++expected_txid;
       tx_entries.tx_entries.emplace_back(process_tx_entry_t{ std::move(tx_info), std::move(tx), std::move(tx_hash) });
     }
@@ -2305,6 +2309,7 @@ void wallet2::check_acc_out_precomp(const tx_out &o, const crypto::key_derivatio
 //----------------------------------------------------------------------------------------------------
 void wallet2::check_acc_out_precomp_once(const tx_out &o, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, size_t i, const is_out_data *is_out_data, tx_scan_info_t &tx_scan_info, bool &already_seen) const
 {
+  // Unsupported output types leave received empty, just as in the cached scan.
   tx_scan_info.received = boost::none;
   if (already_seen)
   {
@@ -2354,6 +2359,7 @@ void wallet2::scan_output(const cryptonote::transaction &tx, bool miner_tx, cons
     CRITICAL_REGION_LOCAL(password_lock);
     if (!m_encrypt_keys_after_refresh && !m_processing_background_cache)
     {
+      THROW_WALLET_EXCEPTION_IF(!m_callback, error::password_needed, tr("Missing callback to get password"));
       boost::optional<epee::wipeable_string> pwd = m_callback->on_get_password(pool ? "output found in pool" : "output received");
       THROW_WALLET_EXCEPTION_IF(!pwd, error::password_needed, tr("Password is needed to compute key image for incoming monero"));
       THROW_WALLET_EXCEPTION_IF(!verify_password(*pwd), error::password_needed, tr("Invalid password: password is needed to compute key image for incoming monero"));
@@ -2381,15 +2387,16 @@ void wallet2::scan_output(const cryptonote::transaction &tx, bool miner_tx, cons
   {
     tx_scan_info.money_transfered = tools::decodeRct(tx.rct_signatures, tx_scan_info.received->derivation, i, tx_scan_info.mask, m_account.get_device());
   }
-  if (tx_scan_info.money_transfered == 0)
+  // Skip outputs with invalid amounts so the refresh can continue.
+  const auto it = tx_money_got_in_outs.find(tx_scan_info.received->index);
+  const uint64_t max_amount = std::numeric_limits<uint64_t>::max() - (it == tx_money_got_in_outs.end() ? 0 : it->second);
+  if (tx_scan_info.money_transfered == 0 || tx_scan_info.money_transfered >= max_amount)
   {
     MERROR("Invalid output amount, skipping");
     tx_scan_info.error = true;
     return;
   }
   outs.push_back(i);
-  THROW_WALLET_EXCEPTION_IF(tx_money_got_in_outs[tx_scan_info.received->index] >= std::numeric_limits<uint64_t>::max() - tx_scan_info.money_transfered,
-      error::wallet_internal_error, "Overflow in received amounts");
   tx_money_got_in_outs[tx_scan_info.received->index] += tx_scan_info.money_transfered;
   tx_scan_info.amount = tx_scan_info.money_transfered;
   ++num_vouts_received;
@@ -2561,7 +2568,6 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
     else if (miner_tx && m_refresh_type == RefreshOptimizeCoinbase && tx.version < 2)
     {
       check_acc_out_precomp_once(tx.vout[0], derivation, additional_derivations, 0, is_out_data_ptr, tx_scan_info[0], output_found[0]);
-      THROW_WALLET_EXCEPTION_IF(tx_scan_info[0].error, error::acc_outs_lookup_error, tx, tx_pub_key, m_account.get_keys());
 
       // this assumes that the miner tx pays a single address
       if (tx_scan_info[0].received)
@@ -2578,7 +2584,6 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
         hwdev.set_mode(hw::device::NONE);
         for (size_t i = 0; i < tx.vout.size(); ++i)
         {
-          THROW_WALLET_EXCEPTION_IF(tx_scan_info[i].error, error::acc_outs_lookup_error, tx, tx_pub_key, m_account.get_keys());
           if (tx_scan_info[i].received)
           {
             const bool received_with_main_derivation = tx_scan_info[i].received->derivation == derivation;
@@ -2598,7 +2603,6 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
       for (size_t i = 0; i < tx.vout.size(); ++i)
       {
         check_acc_out_precomp_once(tx.vout[i], derivation, additional_derivations, i, is_out_data_ptr, tx_scan_info[i], output_found[i]);
-        THROW_WALLET_EXCEPTION_IF(tx_scan_info[i].error, error::acc_outs_lookup_error, tx, tx_pub_key, m_account.get_keys());
         if (tx_scan_info[i].received)
         {
           hw::device &hwdev = m_account.get_device();
@@ -2622,9 +2626,7 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
       //usually we have only one transfer for user in transaction
       if (!pool)
       {
-        THROW_WALLET_EXCEPTION_IF(tx.vout.size() != o_indices.size(), error::wallet_internal_error,
-            "transactions outputs size=" + std::to_string(tx.vout.size()) +
-            " not match with daemon response size=" + std::to_string(o_indices.size()));
+        check_output_indices(tx, o_indices);
 
         // we're going to re-process this receive when background sync is disabled
         if (m_background_syncing && m_background_sync_data.txs.find(txid) == m_background_sync_data.txs.end())
@@ -3171,10 +3173,7 @@ bool wallet2::should_skip_block(const cryptonote::block &b, uint64_t height) con
 //----------------------------------------------------------------------------------------------------
 void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cryptonote::block_complete_entry& bche, const parsed_block &parsed_block, const crypto::hash& bl_id, uint64_t height, const std::vector<tx_cache_data> &tx_cache_data, size_t tx_cache_data_offset, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache)
 {
-  THROW_WALLET_EXCEPTION_IF(bche.txs.size() + 1 != parsed_block.o_indices.indices.size(), error::wallet_internal_error,
-      "block transactions=" + std::to_string(bche.txs.size()) +
-      " not match with daemon response size=" + std::to_string(parsed_block.o_indices.indices.size()));
-
+  THROW_WALLET_EXCEPTION_IF(bche.txs.size() != b.tx_hashes.size(), error::wallet_internal_error, "Wrong amount of transactions for block");
   THROW_WALLET_EXCEPTION_IF(height != m_blockchain.size(), error::wallet_internal_error,
       "New blockchain entry mismatch: block height " + std::to_string(height) +
       " is not the expected next height " + std::to_string(m_blockchain.size()));
@@ -3191,8 +3190,6 @@ void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cry
     TIME_MEASURE_FINISH(miner_tx_handle_time);
 
     TIME_MEASURE_START(txs_handle_time);
-    THROW_WALLET_EXCEPTION_IF(bche.txs.size() != b.tx_hashes.size(), error::wallet_internal_error, "Wrong amount of transactions for block");
-    THROW_WALLET_EXCEPTION_IF(bche.txs.size() != parsed_block.txes.size(), error::wallet_internal_error, "Wrong amount of transactions for block");
     for (size_t idx = 0; idx < b.tx_hashes.size(); ++idx)
     {
       process_new_transaction(b.tx_hashes[idx], parsed_block.txes[idx], parsed_block.o_indices.indices[idx+1].indices, height, b.major_version, b.timestamp, false, false, false, tx_cache_data[tx_cache_data_offset++], output_tracker_cache);
@@ -3461,6 +3458,15 @@ void wallet2::process_parsed_blocks(const uint64_t start_height, const std::vect
 
     THROW_WALLET_EXCEPTION_IF(parsed_blocks[i].txes.size() != parsed_blocks[i].block.tx_hashes.size(),
         error::wallet_internal_error, "Mismatched parsed_blocks[i].txes.size() and parsed_blocks[i].block.tx_hashes.size()");
+
+    // Check the whole block before processing any transactions or handling a reorg.
+    const auto &indices = parsed_blocks[i].o_indices.indices;
+    THROW_WALLET_EXCEPTION_IF(indices.size() != parsed_blocks[i].txes.size() + 1, error::wallet_internal_error, "Wrong number of output index lists for block");
+    if (m_refresh_type != RefreshNoCoinbase)
+      check_output_indices(parsed_blocks[i].block.miner_tx, indices[0].indices);
+    for (size_t j = 0; j < parsed_blocks[i].txes.size(); ++j)
+      check_output_indices(parsed_blocks[i].txes[j], indices[j + 1].indices);
+
     if (should_skip_block(parsed_blocks[i].block, start_height + i))
     {
       txidx += 1 + parsed_blocks[i].block.tx_hashes.size();
@@ -5049,9 +5055,6 @@ boost::optional<wallet2::keys_file_data> wallet2::get_keys_file_data(const crypt
   value2.SetUint(m_subaddress_lookahead_minor);
   json.AddMember("subaddress_lookahead_minor", value2, json.GetAllocator());
 
-  value2.SetInt(m_original_keys_available ? 1 : 0);
-  json.AddMember("original_keys_available", value2, json.GetAllocator());
-
   value2.SetInt(m_export_format);
   json.AddMember("export_format", value2, json.GetAllocator());
 
@@ -5067,18 +5070,6 @@ boost::optional<wallet2::keys_file_data> wallet2::get_keys_file_data(const crypt
   value.SetString(m_device_derivation_path.c_str(), m_device_derivation_path.size());
   json.AddMember("device_derivation_path", value, json.GetAllocator());
 
-  std::string original_address;
-  std::string original_view_secret_key;
-  if (m_original_keys_available)
-  {  
-    original_address = get_account_address_as_str(m_nettype, false, m_original_address);
-    value.SetString(original_address.c_str(), original_address.length());
-    json.AddMember("original_address", value, json.GetAllocator());
-    original_view_secret_key = epee::string_tools::pod_to_hex(unwrap(unwrap(m_original_view_secret_key)));
-    value.SetString(original_view_secret_key.c_str(), original_view_secret_key.length());
-    json.AddMember("original_view_secret_key", value, json.GetAllocator());
-  }
-  
   // This value is serialized for compatibility with wallets which support the pay-to-use RPC system
   value2.SetInt(0);
   json.AddMember("persistent_rpc_client_id", value2, json.GetAllocator());
@@ -5327,7 +5318,6 @@ bool wallet2::load_keys_buf(const std::string& keys_buf, const epee::wipeable_st
     m_setup_background_mining = BackgroundMiningMaybe;
     m_subaddress_lookahead_major = SUBADDRESS_LOOKAHEAD_MAJOR;
     m_subaddress_lookahead_minor = SUBADDRESS_LOOKAHEAD_MINOR;
-    m_original_keys_available = false;
     m_export_format = ExportFormat::Binary;
     m_device_name = "";
     m_device_derivation_path = "";
@@ -5529,35 +5519,6 @@ bool wallet2::load_keys_buf(const std::string& keys_buf, const epee::wipeable_st
 
     GET_FIELD_FROM_JSON_RETURN_ON_ERROR(json, device_derivation_path, std::string, String, false, std::string());
     m_device_derivation_path = field_device_derivation_path;
-    
-    if (json.HasMember("original_keys_available"))
-    {
-      GET_FIELD_FROM_JSON_RETURN_ON_ERROR(json, original_keys_available, int, Int, false, false);
-      m_original_keys_available = field_original_keys_available;
-      if (m_original_keys_available)
-      {
-        GET_FIELD_FROM_JSON_RETURN_ON_ERROR(json, original_address, std::string, String, true, std::string());
-        address_parse_info info;
-        bool ok = get_account_address_from_str(info, m_nettype, field_original_address);
-        if (!ok)
-        {
-          LOG_ERROR("Failed to parse original_address from JSON");
-          return false;
-        }
-        m_original_address = info.address;
-        GET_FIELD_FROM_JSON_RETURN_ON_ERROR(json, original_view_secret_key, std::string, String, true, std::string());
-        ok = epee::string_tools::hex_to_pod(field_original_view_secret_key, m_original_view_secret_key);
-        if (!ok)
-        {
-          LOG_ERROR("Failed to parse original_view_secret_key from JSON");
-          return false;
-        }
-      }
-    }
-    else
-    {
-      m_original_keys_available = false;
-    }
 
     GET_FIELD_FROM_JSON_RETURN_ON_ERROR(json, enable_multisig, int, Int, false, false);
     m_enable_multisig = field_enable_multisig;
@@ -5922,21 +5883,26 @@ void wallet2::init_type(hw::device::device_type device_type)
   m_multisig = false;
   m_multisig_threshold = 0;
   m_multisig_signers.clear();
-  m_original_keys_available = false;
   m_key_device_type = device_type;
 }
 
 void wallet2::prepare_generate(const std::string& wallet_)
 {
-  clear();
-  prepare_file_names(wallet_);
+  // check for existing files before touching any state, so a failed generate
+  // doesn't leave this object bound to (and later storing over) another wallet
+  std::string keys_file, wallet_file;
+  do_prepare_file_names(wallet_, keys_file, wallet_file);
 
   if (!wallet_.empty())
   {
     boost::system::error_code ignored_ec;
-    THROW_WALLET_EXCEPTION_IF(boost::filesystem::exists(m_wallet_file, ignored_ec), error::file_exists, m_wallet_file);
-    THROW_WALLET_EXCEPTION_IF(boost::filesystem::exists(m_keys_file,   ignored_ec), error::file_exists, m_keys_file);
+    THROW_WALLET_EXCEPTION_IF(boost::filesystem::exists(wallet_file, ignored_ec), error::file_exists, wallet_file);
+    THROW_WALLET_EXCEPTION_IF(boost::filesystem::exists(keys_file,   ignored_ec), error::file_exists, keys_file);
   }
+
+  clear();
+  m_keys_file = std::move(keys_file);
+  m_wallet_file = std::move(wallet_file);
 }
 
 void wallet2::finish_generate(const std::string& wallet_, bool watch_only, const epee::wipeable_string& password, bool create_address_file)
@@ -6015,9 +5981,6 @@ void wallet2::generate(const std::string& wallet_, const epee::wipeable_string& 
 
   m_account.make_multisig(view_secret_key, spend_secret_key, spend_public_key, multisig_keys);
 
-  // Not possible to restore a multisig wallet that is able to activate the MMS
-  // (because the original keys are not (yet) part of the restore info), so
-  // keep m_original_keys_available to false
   init_type(hw::device::device_type::SOFTWARE);
   m_multisig = true;
   m_multisig_threshold = threshold;
@@ -6334,16 +6297,6 @@ std::string wallet2::make_multisig(const epee::wipeable_string &password,
   multisig_account.initialize_kex(threshold, signers, expanded_msgs);
   CHECK_AND_ASSERT_THROW_MES(multisig_account.account_is_active(), "Failed to activate multisig account.");
 
-  // update wallet state
-  if (!m_original_keys_available)
-  {
-    // Save the original i.e. non-multisig keys so the MMS can continue to use them to encrypt and decrypt messages
-    // (making a wallet multisig overwrites those keys, see account_base::make_multisig)
-    m_original_address = this->get_account().get_keys().m_account_address;
-    m_original_view_secret_key = this->get_account().get_keys().m_view_secret_key;
-    m_original_keys_available = true;
-  }
-
   // clear wallet caches
   this->clear();
 
@@ -6356,7 +6309,6 @@ std::string wallet2::make_multisig(const epee::wipeable_string &password,
       "Failed to create multisig wallet account due to bad keys");
 
   this->init_type(hw::device::device_type::SOFTWARE);
-  m_original_keys_available = true;
   m_multisig = true;
   m_multisig_threshold = threshold;
   m_multisig_signers = signers;
@@ -6667,8 +6619,8 @@ void wallet2::write_watch_only_wallet(const std::string& wallet_name, const epee
 //----------------------------------------------------------------------------------------------------
 void wallet2::wallet_exists(const std::string& file_path, bool& keys_file_exists, bool& wallet_file_exists)
 {
-  std::string keys_file, wallet_file, mms_file;
-  do_prepare_file_names(file_path, keys_file, wallet_file, mms_file);
+  std::string keys_file, wallet_file;
+  do_prepare_file_names(file_path, keys_file, wallet_file);
 
   boost::system::error_code ignore;
   keys_file_exists = boost::filesystem::exists(keys_file, ignore);
@@ -6732,7 +6684,7 @@ bool wallet2::parse_payment_id(const std::string& payment_id_str, crypto::hash& 
 //----------------------------------------------------------------------------------------------------
 bool wallet2::prepare_file_names(const std::string& file_path)
 {
-  do_prepare_file_names(file_path, m_keys_file, m_wallet_file, m_mms_file);
+  do_prepare_file_names(file_path, m_keys_file, m_wallet_file);
   return true;
 }
 //----------------------------------------------------------------------------------------------------
@@ -6964,16 +6916,6 @@ void wallet2::load(const std::string& wallet_, const epee::wipeable_string& pass
 
   if (get_num_subaddress_accounts() == 0)
     add_subaddress_account(tr("Primary account"));
-
-  try
-  {
-    if (use_fs)
-      m_message_store.read_from_file(get_multisig_wallet_state(), m_mms_file);
-  }
-  catch (const std::exception &e)
-  {
-    MERROR("Failed to initialize MMS, it will be unusable");
-  }
 
   try
   {
@@ -7280,9 +7222,8 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
 
   std::string target_keys_file = m_keys_file;
   std::string target_wallet_file = m_wallet_file;
-  std::string target_mms_file = m_mms_file;
   if (!path.empty())
-    do_prepare_file_names(path, target_keys_file, target_wallet_file, target_mms_file);
+    do_prepare_file_names(path, target_keys_file, target_wallet_file);
 
   // The cache filename itself can end in ".keys". Keep an explicit save to it in place.
   bool same_file = had_old_wallet_files && (path.empty() || path == m_wallet_file);
@@ -7362,13 +7303,11 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
   const std::string old_file = m_wallet_file;
   const std::string old_keys_file = m_keys_file;
   const std::string old_address_file = m_wallet_file + ".address.txt";
-  const std::string old_mms_file = m_mms_file;
 
   if (!same_file)
   {
     m_keys_file = std::move(target_keys_file);
     m_wallet_file = std::move(target_wallet_file);
-    m_mms_file = std::move(target_mms_file);
   }
 
   if (!same_file || force_rewrite_keys)
@@ -7398,14 +7337,6 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
     r = boost::filesystem::remove(old_keys_file);
     if (!r) {
       LOG_ERROR("error removing file: " << old_keys_file);
-    }
-    // remove old message store file
-    if (boost::filesystem::exists(old_mms_file))
-    {
-      r = boost::filesystem::remove(old_mms_file);
-      if (!r) {
-        LOG_ERROR("error removing file: " << old_mms_file);
-      }
     }
   }
 
@@ -7438,13 +7369,6 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
   {
     const bool r = save_to_file(m_wallet_file + ".address.txt", m_account.get_public_address_str(m_nettype), true);
     if (!r) MERROR("String with address text not saved");
-  }
-
-  if (m_message_store.get_active())
-  {
-    // While the "m_message_store" object of course always exist, a file for the message
-    // store should only exist if the MMS is really active
-    m_message_store.write_to_file(get_multisig_wallet_state(), m_mms_file);
   }
 
   if (m_background_sync_type == BackgroundSyncCustomPassword && !m_background_syncing && !m_is_background_wallet)
@@ -14460,6 +14384,8 @@ void wallet2::process_background_cache(const background_sync_data_t &background_
   // chronological order. The background cache should contain a superset of
   // *all* the wallet's txs from after the background sync start height.
   MDEBUG("Processing " << background_sync_data.txs.size() << " background synced txs starting from height " << background_sync_data.start_height);
+  // Detaching clears the live cache. Don't replay it again if processing the copy fails.
+  m_background_sync_data.first_refresh_done = false;
   detached_blockchain_data dbd = detach_blockchain(background_sync_data.start_height);
 
   for (const auto &bgs_tx : sorted_bgs_cache)
@@ -16092,33 +16018,6 @@ uint64_t wallet2::get_segregation_fork_height() const
 //----------------------------------------------------------------------------------------------------
 void wallet2::generate_genesis(cryptonote::block& b) const {
   cryptonote::generate_genesis_block(b, get_config(m_nettype).GENESIS_TX, get_config(m_nettype).GENESIS_NONCE);
-}
-//----------------------------------------------------------------------------------------------------
-mms::multisig_wallet_state wallet2::get_multisig_wallet_state() const
-{
-  const multisig::multisig_account_status ms_status{get_multisig_status()};
-
-  mms::multisig_wallet_state state;
-  state.nettype = m_nettype;
-  state.multisig = ms_status.multisig_is_active;
-  state.multisig_is_ready = ms_status.is_ready;
-  state.multisig_kex_is_done = ms_status.kex_is_done;
-  state.has_multisig_partial_key_images = has_multisig_partial_key_images();
-  state.multisig_rounds_passed = m_multisig_rounds_passed;
-  state.num_transfer_details = m_transfers.size();
-  if (state.multisig)
-  {
-    THROW_WALLET_EXCEPTION_IF(!m_original_keys_available, error::wallet_internal_error, "MMS use not possible because own original Monero address not available");
-    state.address = m_original_address;
-    state.view_secret_key = m_original_view_secret_key;
-  }
-  else
-  {
-    state.address = m_account.get_keys().m_account_address;
-    state.view_secret_key = m_account.get_keys().m_view_secret_key;
-  }
-  state.mms_file=m_mms_file;
-  return state;
 }
 //----------------------------------------------------------------------------------------------------
 wallet_device_callback * wallet2::get_device_callback()
