@@ -1477,7 +1477,7 @@ namespace nodetool
           return;
         }
 
-        pi = context.peer_id = rsp.node_data.peer_id;
+        context.peer_id = rsp.node_data.peer_id;
         context.m_rpc_port = rsp.node_data.rpc_port;
         context.m_rpc_credits_per_hash = rsp.node_data.rpc_credits_per_hash;
         context.support_flags = rsp.node_data.support_flags;
@@ -1501,6 +1501,7 @@ namespace nodetool
       {
         LOG_DEBUG_CC(context, " COMMAND_HANDSHAKE(AND CLOSE) INVOKED OK");
       }
+      pi = rsp.node_data.peer_id;
       context_ = context;
     }, std::chrono::milliseconds{P2P_DEFAULT_HANDSHAKE_INVOKE_TIMEOUT});
 
@@ -1742,22 +1743,22 @@ namespace nodetool
   }
 
   template<class t_payload_net_handler>
-  bool node_server<t_payload_net_handler>::check_connection_and_handshake_with_peer(const epee::net_utils::network_address& na, uint64_t last_seen_stamp)
+  std::optional<peerid_type> node_server<t_payload_net_handler>::check_connection_and_handshake_with_peer(const epee::net_utils::network_address& na, uint64_t last_seen_stamp)
   {
     network_zone& zone = m_network_zones.at(na.get_zone());
     if (zone.m_connect == nullptr)
-      return false;
+      return std::nullopt;
 
     peerid_type pi;
     boost::optional<p2p_connection_context> con;
     if (!connect_and_handshake_with_peer(zone, na, last_seen_stamp, white, true, pi, con))
-      return false;
+      return std::nullopt;
 
     zone.m_net_server.get_config_object().close(con->m_connection_id, false);
 
     LOG_DEBUG_CC(*con, "CONNECTION HANDSHAKED OK AND CLOSED.");
 
-    return true;
+    return pi;
   }
 
 #undef LOG_PRINT_CC_PRIORITY_NODE
@@ -1879,12 +1880,13 @@ namespace nodetool
     {
       ++outer_loop_count;
 
-      const uint32_t next_needed_pruning_stripe = m_payload_handler.get_next_needed_pruning_stripe().second;
+      const bool is_public_zone = &zone == &m_network_zones.at(epee::net_utils::zone::public_);
+      const uint32_t next_needed_pruning_stripe = is_public_zone
+        ? m_payload_handler.get_next_needed_pruning_stripe().second : 0;
 
       // Build a list of all distinct IPv4 /24 and IPv6 /32 groups we are connected to right now; to catch
       // any connection changes, re-build the list for every outer try loop pass
       std::set<peer_group> connected_groups;
-      const bool is_public_zone = &zone == &m_network_zones.at(epee::net_utils::zone::public_);
       if (is_public_zone)
       {
         zone.m_net_server.get_config_object().foreach_connection([&](const p2p_connection_context& cntxt)
@@ -2717,7 +2719,10 @@ namespace nodetool
     network_zone& zone = m_network_zones.at(zone_type);
 
     //will add self to peerlist if in same zone as outgoing later in this function
-    const bool outgoing_to_same_zone = !context.m_is_income && zone.get_our_address().get_zone() == zone_type;
+    const auto our_address = zone.get_our_address();
+    const bool outgoing_to_same_zone = !context.m_is_income && our_address.get_zone() == zone_type;
+    const bool delay_peerlist = is_anonymous_outbound(context) &&
+      !m_payload_handler.no_sync() && !m_payload_handler.is_synchronized();
     const uint32_t max_peerlist_size = P2P_DEFAULT_PEERS_IN_HANDSHAKE - (outgoing_to_same_zone ? 1 : 0);
 
     std::vector<peerlist_entry> local_peerlist_new;
@@ -2730,23 +2735,33 @@ namespace nodetool
     do not know the address of the connecting peer. This is relayed to them,
     iff the node has setup an inbound hidden service.
 
-    \note Insert into `local_peerlist_new` so that it is only sent once like
-      the other peers. */
-    if(outgoing_to_same_zone)
-    {
-      local_peerlist_new.insert(
-        local_peerlist_new.begin() + crypto::rand_range(std::size_t(0), local_peerlist_new.size()),
-        peerlist_entry{zone.get_our_address(), zone.m_config.m_peer_id, 0}
-      );
-    }
-
+    Only add our anonymous address when another peer is already in the
+    response. While an anonymous outbound connection is unsynchronized, do
+    not send any peerlist entries. The first response after synchronization
+    can then contain the full eligible peerlist alongside our address. */
     //only include out peers we did not already send
-    rsp.local_peerlist_new.reserve(local_peerlist_new.size());
+    rsp.local_peerlist_new.reserve(local_peerlist_new.size() + 1);
     for (auto &pe: local_peerlist_new)
     {
+      if (delay_peerlist)
+        continue;
+      if (zone_type != epee::net_utils::zone::public_ && pe.adr.is_same_host(our_address))
+        continue;
       if (!context.sent_addresses.insert(pe.adr).second)
         continue;
       rsp.local_peerlist_new.push_back(std::move(pe));
+    }
+    const auto is_other_peer = [&context](const peerlist_entry& peer) {
+      return !peer.adr.is_same_host(context.m_remote_address);
+    };
+    if (outgoing_to_same_zone && !delay_peerlist &&
+        std::any_of(rsp.local_peerlist_new.begin(), rsp.local_peerlist_new.end(), is_other_peer) &&
+        context.sent_addresses.insert(our_address).second)
+    {
+      rsp.local_peerlist_new.insert(
+        rsp.local_peerlist_new.begin() + crypto::rand_range(std::size_t(0), rsp.local_peerlist_new.size()),
+        peerlist_entry{our_address, zone.m_config.m_peer_id, 0}
+      );
     }
     if (!is_anonymous_outbound(context))
       m_payload_handler.get_payload_sync_data(rsp.payload_data);
@@ -3165,15 +3180,16 @@ namespace nodetool
       if (should_skip_connect_address(pe.adr, m_use_ipv6))
         continue;
 
-      if (!check_connection_and_handshake_with_peer(pe.adr, pe.last_seen))
+      const auto peer_id = check_connection_and_handshake_with_peer(pe.adr, pe.last_seen);
+      if (!peer_id)
       {
         zone.second.m_peerlist.remove_from_peer_gray(pe);
         LOG_PRINT_L2("PEER EVICTED FROM GRAY PEER LIST: address: " << pe.adr.host_str() << " Peer ID: " << peerid_to_string(pe.id));
       }
       else
       {
-        zone.second.m_peerlist.set_peer_just_seen(pe.id, pe.adr, pe.pruning_seed, pe.rpc_port, pe.rpc_credits_per_hash);
-        LOG_PRINT_L2("PEER PROMOTED TO WHITE PEER LIST IP address: " << pe.adr.host_str() << " Peer ID: " << peerid_to_string(pe.id));
+        zone.second.m_peerlist.set_peer_just_seen(*peer_id, pe.adr, pe.pruning_seed, pe.rpc_port, pe.rpc_credits_per_hash);
+        LOG_PRINT_L2("PEER PROMOTED TO WHITE PEER LIST IP address: " << pe.adr.host_str() << " Peer ID: " << peerid_to_string(*peer_id));
       }
     }
     return true;

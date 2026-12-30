@@ -41,7 +41,10 @@
 #include "unit_tests_utils.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
+#include <cstring>
+#include <ctime>
 #include <thread>
 
 #define MAKE_IPV4_ADDRESS(a,b,c,d) epee::net_utils::ipv4_network_address{MAKE_IP(a,b,c,d),0}
@@ -98,9 +101,24 @@ public:
   bool init(const boost::program_options::variables_map& vm) {return true ;}
   bool deinit(){return true;}
   bool get_short_chain_history(std::list<crypto::hash>& ids, uint64_t& current_height) const { return true; }
-  bool have_block(const crypto::hash& id, int *where = NULL) const {return false;}
-  bool have_block_unlocked(const crypto::hash& id, int *where = NULL) const {return false;}
-  void get_blockchain_top(uint64_t& height, crypto::hash& top_id)const{height=0;top_id=crypto::null_hash;}
+  bool have_sync_top = false;
+  crypto::hash sync_top = crypto::null_hash;
+  bool have_block(const crypto::hash& id, int *where = NULL) const
+  {
+    if (have_sync_top && id == sync_top)
+    {
+      if (where)
+        *where = HAVE_BLOCK_MAIN_CHAIN;
+      return true;
+    }
+    return false;
+  }
+  bool have_block_unlocked(const crypto::hash& id, int *where = NULL) const { return have_block(id, where); }
+  void get_blockchain_top(uint64_t& height, crypto::hash& top_id) const
+  {
+    height = 0;
+    top_id = have_sync_top ? sync_top : crypto::null_hash;
+  }
   bool handle_incoming_tx(const cryptonote::blobdata& tx_blob, cryptonote::transaction& tx, crypto::hash& txid, cryptonote::tx_verification_context& tvc, cryptonote::relay_method tx_relay, bool relayed) { return true; }
   bool handle_single_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *b, cryptonote::block_verification_context& bvc, cryptonote::pool_supplement& extra_block_txs, bool update_miner_blocktemplate = true) { return true; }
   bool handle_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *block, cryptonote::block_verification_context& bvc, bool update_miner_blocktemplate = true) { return true; }
@@ -373,6 +391,155 @@ TEST(node_server, anonymous_inbound_bind_port)
 
   EXPECT_FALSE(parse("invalid"));
   EXPECT_FALSE(parse("65536"));
+}
+
+TEST(node_server, timed_sync_delays_anonymous_peerlist_until_synchronized)
+{
+  using context_t = nodetool::p2p_connection_context_t<cryptonote::cryptonote_connection_context>;
+  using timed_sync = nodetool::COMMAND_TIMED_SYNC_T<cryptonote::CORE_SYNC_DATA>;
+
+  test_core pr_core;
+  cryptonote::t_cryptonote_protocol_handler<test_core> cprotocol(pr_core, nullptr);
+  Server server(cprotocol);
+  cprotocol.set_p2p_endpoint(&server);
+  auto& zone = server.add_zone(epee::net_utils::zone::tor);
+
+  const auto our_address = epee::net_utils::network_address{
+    MONERO_UNWRAP(net::tor_address::make("vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion", 18080))};
+  const auto remote_address = epee::net_utils::network_address{
+    MONERO_UNWRAP(net::tor_address::make("zpv4fa3szgel7vf6jdjeugizdclq2vzkelscs2bhbgnlldzzggcen3ad.onion", 18080))};
+  const auto other_address = epee::net_utils::network_address{
+    MONERO_UNWRAP(net::tor_address::make("zbjkbsxc5munw3qusl7j2hpcmikhqocdf4pqhnhtpzw5nt5jrmofptid.onion", 18080))};
+  const auto other_address2 = epee::net_utils::network_address{
+    MONERO_UNWRAP(net::tor_address::make("plowsof3t5hogddwabaeiyrno25efmzfxyro2vligremt7sxpsclfaid.onion", 18080))};
+  zone.set_our_address(our_address);
+
+  auto invoke_timed_sync = [&](const epee::net_utils::network_address& remote, context_t& context) {
+    static_cast<epee::net_utils::connection_context_base&>(context) =
+      epee::net_utils::connection_context_base{boost::uuids::uuid{}, remote, false, false};
+    context.set_state_normal();
+    const timed_sync::request request{};
+    const epee::byte_slice in = epee::serialization::store_t_to_binary(request);
+    epee::byte_stream out;
+    auto& commands = static_cast<epee::levin::levin_commands_handler<context_t>&>(server);
+    EXPECT_EQ(commands.invoke(timed_sync::ID, {in.data(), in.size()}, out, context), 1);
+    timed_sync::response response{};
+    EXPECT_TRUE(epee::serialization::load_t_from_binary(response, {out.data(), out.size()}));
+    return response;
+  };
+
+  context_t empty_context;
+  auto response = invoke_timed_sync(remote_address, empty_context);
+  EXPECT_TRUE(response.local_peerlist_new.empty());
+
+  nodetool::peerlist_entry other_peer{};
+  other_peer.adr = other_address;
+  other_peer.id = 2;
+  ASSERT_TRUE(zone.m_peerlist.append_with_peer_white(other_peer));
+  nodetool::peerlist_entry other_peer2{};
+  other_peer2.adr = other_address2;
+  other_peer2.id = 4;
+  ASSERT_TRUE(zone.m_peerlist.append_with_peer_white(other_peer2));
+
+  response = invoke_timed_sync(remote_address, empty_context);
+  EXPECT_TRUE(response.local_peerlist_new.empty());
+  EXPECT_TRUE(empty_context.sent_addresses.empty());
+
+  zone.set_our_address(epee::net_utils::network_address{});
+  context_t no_address_context;
+  response = invoke_timed_sync(remote_address, no_address_context);
+  EXPECT_TRUE(response.local_peerlist_new.empty());
+  EXPECT_TRUE(no_address_context.sent_addresses.empty());
+  zone.set_our_address(our_address);
+
+  cprotocol.set_no_sync(true);
+  context_t no_sync_context;
+  response = invoke_timed_sync(remote_address, no_sync_context);
+  EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
+    [&](const auto& peer) { return peer.adr.is_same_host(our_address); }), 1);
+  EXPECT_EQ(no_sync_context.sent_addresses.count(other_address) + no_sync_context.sent_addresses.count(other_address2), 2u);
+  cprotocol.set_no_sync(false);
+
+  pr_core.have_sync_top = true;
+  pr_core.sync_top.data[0] = 4;
+  cryptonote::CORE_SYNC_DATA sync_data{};
+  sync_data.current_height = 1;
+  sync_data.top_id = pr_core.sync_top;
+  cryptonote::cryptonote_connection_context sync_context;
+  static_cast<epee::net_utils::connection_context_base&>(sync_context) =
+    epee::net_utils::connection_context_base{boost::uuids::uuid{}, remote_address, false, false};
+  sync_context.set_state_normal();
+  ASSERT_TRUE(cprotocol.process_payload_sync_data(sync_data, sync_context, true));
+
+  response = invoke_timed_sync(remote_address, empty_context);
+  ASSERT_EQ(response.local_peerlist_new.size(), 3u);
+  EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
+    [&](const auto& peer) { return peer.adr.is_same_host(our_address); }), 1);
+  EXPECT_EQ(empty_context.sent_addresses.count(other_address) + empty_context.sent_addresses.count(other_address2), 2u);
+  EXPECT_EQ(empty_context.sent_addresses.count(our_address), 1u);
+
+  zone.set_our_address(epee::net_utils::network_address{});
+  context_t synchronized_no_address_context;
+  response = invoke_timed_sync(remote_address, synchronized_no_address_context);
+  ASSERT_EQ(response.local_peerlist_new.size(), 2u);
+  EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
+    [&](const auto& peer) { return peer.adr.is_same_host(our_address); }), 0);
+  zone.set_our_address(our_address);
+
+  ASSERT_TRUE(zone.m_peerlist.remove_from_peer_white(other_peer));
+  ASSERT_TRUE(zone.m_peerlist.remove_from_peer_white(other_peer2));
+
+  nodetool::peerlist_entry remote_peer{};
+  remote_peer.adr = epee::net_utils::network_address{
+    MONERO_UNWRAP(net::tor_address::make("zpv4fa3szgel7vf6jdjeugizdclq2vzkelscs2bhbgnlldzzggcen3ad.onion", 28080))};
+  remote_peer.id = 1;
+  ASSERT_TRUE(zone.m_peerlist.append_with_peer_white(remote_peer));
+  context_t remote_only_context;
+  response = invoke_timed_sync(remote_address, remote_only_context);
+  ASSERT_EQ(response.local_peerlist_new.size(), 1u);
+  EXPECT_EQ(response.local_peerlist_new.front().adr, remote_peer.adr);
+  EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
+    [&](const auto& peer) { return peer.adr.is_same_host(our_address); }), 0);
+
+  ASSERT_TRUE(zone.m_peerlist.remove_from_peer_white(remote_peer));
+  ASSERT_TRUE(zone.m_peerlist.append_with_peer_white(other_peer));
+  context_t sent_context;
+  sent_context.sent_addresses.insert(other_address);
+  response = invoke_timed_sync(remote_address, sent_context);
+  EXPECT_TRUE(response.local_peerlist_new.empty());
+
+  ASSERT_TRUE(zone.m_peerlist.remove_from_peer_white(other_peer));
+  nodetool::peerlist_entry our_peer{};
+  our_peer.adr = epee::net_utils::network_address{
+    MONERO_UNWRAP(net::tor_address::make("vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion", 28080))};
+  our_peer.id = 3;
+  ASSERT_TRUE(zone.m_peerlist.append_with_peer_white(our_peer));
+  context_t our_only_context;
+  response = invoke_timed_sync(remote_address, our_only_context);
+  EXPECT_TRUE(response.local_peerlist_new.empty());
+
+  ASSERT_TRUE(zone.m_peerlist.remove_from_peer_white(our_peer));
+  ASSERT_TRUE(zone.m_peerlist.append_with_peer_white(other_peer));
+  context_t mixed_context;
+  response = invoke_timed_sync(remote_address, mixed_context);
+  ASSERT_EQ(response.local_peerlist_new.size(), 2u);
+  EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
+    [&](const auto& peer) { return peer.adr == our_address; }), 1);
+  EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
+    [&](const auto& peer) { return peer.adr == other_address; }), 1);
+
+  response = invoke_timed_sync(remote_address, mixed_context);
+  EXPECT_TRUE(response.local_peerlist_new.empty());
+
+  auto& i2p_zone = server.add_zone(epee::net_utils::zone::i2p);
+  const auto i2p_our_address = epee::net_utils::network_address{
+    MONERO_UNWRAP(net::i2p_address::make("vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopn.b32.i2p:18080"))};
+  const auto i2p_remote_address = epee::net_utils::network_address{
+    MONERO_UNWRAP(net::i2p_address::make("xmrto2bturnore26xmrto2bturnore26xmrto2bturnore26xmr2.b32.i2p:18080"))};
+  i2p_zone.set_our_address(i2p_our_address);
+  context_t i2p_context;
+  response = invoke_timed_sync(i2p_remote_address, i2p_context);
+  EXPECT_TRUE(response.local_peerlist_new.empty());
 }
 
 namespace
@@ -2678,6 +2845,79 @@ namespace
   }
 }
 
+TEST(cryptonote_protocol_handler, hidden_peers_do_not_select_sync_pruning_stripe)
+{
+  target_test_core core;
+  core.target_height = 100000;
+  target_test_p2p p2p;
+  cryptonote::t_cryptonote_protocol_handler<target_test_core> handler{core, &p2p};
+  ASSERT_TRUE(handler.init(make_regtest_options(".")));
+  handler.set_max_out_peers(epee::net_utils::zone::public_, 12);
+
+  std::array<cryptonote::cryptonote_connection_context, 3> peers;
+  for (size_t i = 0; i < peers.size(); ++i)
+  {
+    boost::uuids::uuid id{};
+    id.data[0] = i + 1;
+    set_test_address(peers[i], id, net::tor_address::unknown());
+    peers[i].set_state_normal();
+    p2p.connections.push_back(&peers[i]);
+  }
+
+  EXPECT_EQ(handler.get_next_needed_pruning_stripe(), (std::make_pair(1u, 1u)));
+
+  for (size_t i = 0; i < peers.size(); ++i)
+  {
+    boost::uuids::uuid id{};
+    id.data[0] = i + 1;
+    set_test_address(peers[i], id, MAKE_IPV4_ADDRESS_PORT(203, 0, 113, i + 1, 18080));
+  }
+  EXPECT_EQ(handler.get_next_needed_pruning_stripe(), (std::make_pair(1u, 2u)));
+}
+
+TEST(node_server, hidden_peer_selection_ignores_sync_pruning_stripe)
+{
+  const path_t dir = create_temp_dir("hidden-pruning-%%%%%%%%%%%%%%%%");
+  ASSERT_FALSE(dir.empty());
+  const epee::scope_guard cleanup([&dir]{ remove_tree(dir); });
+
+  target_test_core core;
+  core.target_height = 100000;
+  cryptonote::t_cryptonote_protocol_handler<target_test_core> protocol{core, nullptr};
+  nodetool::node_server<decltype(protocol)> server{protocol};
+  protocol.set_p2p_endpoint(&server);
+
+  auto vm = make_regtest_options(dir);
+  vm.find(cryptonote::arg_offline.name)->second = boost::program_options::variable_value(false, false);
+  vm.find(nodetool::arg_p2p_bind_port.name)->second = boost::program_options::variable_value(std::string("0"), false);
+  vm.find(nodetool::arg_tx_proxy.name)->second = boost::program_options::variable_value(std::vector<std::string>{"tor,127.0.0.1:9050,1"}, false);
+  ASSERT_TRUE(server.init(vm));
+  const epee::scope_guard deinit{[&server]{ server.deinit(); }};
+  ASSERT_EQ(protocol.get_next_needed_pruning_stripe().second, 1u);
+
+  auto& tor = server.add_zone(epee::net_utils::zone::tor);
+  auto peer = make_peer(MONERO_UNWRAP(net::tor_address::make("vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion", 18080)), 1, std::time(nullptr));
+  peer.pruning_seed = tools::make_pruning_seed(2, CRYPTONOTE_PRUNING_LOG_STRIPES);
+  ASSERT_TRUE(tor.m_peerlist.append_with_peer_white(peer));
+  ASSERT_EQ(tor.m_peerlist.get_white_peers_count(), 1u);
+
+  static std::atomic<bool> attempted{false};
+  attempted = false;
+  using context_t = nodetool::p2p_connection_context_t<cryptonote::cryptonote_connection_context>;
+  tor.m_connect = [](auto&, const auto& remote, auto) -> boost::optional<context_t> {
+    if (remote.get_zone() == epee::net_utils::zone::tor && remote.port() == 18080)
+      attempted = true;
+    return boost::none;
+  };
+
+  std::thread worker{[&server]{ server.run(); }};
+  for (unsigned int i = 0; i < 50 && !attempted; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+  server.send_stop_signal();
+  worker.join();
+  EXPECT_TRUE(attempted);
+}
+
 static void check_standby_peer_retries_missing_fork_suffix(uint64_t chain_height)
 {
   known_top_test_core core;
@@ -3349,6 +3589,360 @@ TEST_F(tx_relay_protocol_test, inventory_does_not_reveal_private_transactions)
       for (const auto& hash : expected)
         EXPECT_NE(std::find(request.t.begin(), request.t.end(), hash), request.t.end());
     }
+  }
+}
+
+namespace
+{
+  crypto::hash pruning_test_hash(uint64_t height)
+  {
+    crypto::hash hash{};
+    std::memcpy(hash.data, &height, sizeof(height));
+    return hash;
+  }
+
+  class pruning_test_core : public test_core
+  {
+  public:
+    uint64_t target_height = 3000000;
+    uint64_t checkpoint_end = 3000000;
+    uint64_t weights_end = 3000000;
+    uint32_t pruning_seed = tools::make_pruning_seed(1, CRYPTONOTE_PRUNING_LOG_STRIPES);
+
+    uint64_t get_target_blockchain_height() const { return target_height; }
+    uint32_t get_blockchain_pruning_seed() const { return pruning_seed; }
+    uint64_t get_earliest_ideal_height_for_version(uint8_t) const { return 1000000; }
+    bool is_within_compiled_block_hash_area(uint64_t height) const { return height < checkpoint_end; }
+    bool has_block_weights(uint64_t height, uint64_t count) const
+    {
+      return height < weights_end && count <= weights_end - height;
+    }
+    bool have_block(const crypto::hash& hash, int* where = nullptr) const
+    {
+      if (hash != pruning_test_hash(current_height - 1))
+        return false;
+      if (where)
+        *where = HAVE_BLOCK_MAIN_CHAIN;
+      return true;
+    }
+    bool have_block_unlocked(const crypto::hash& hash, int* where = nullptr) const
+    {
+      return have_block(hash, where);
+    }
+    crypto::hash get_block_id_by_height(uint64_t height) const { return pruning_test_hash(height); }
+    uint64_t prevalidate_block_hashes(uint64_t, const std::vector<crypto::hash>& hashes, const std::vector<uint64_t>&)
+    {
+      return hashes.size();
+    }
+    bool get_short_chain_history(std::list<crypto::hash>& hashes, uint64_t& height) const
+    {
+      height = current_height;
+      hashes.push_back(pruning_test_hash(current_height - 1));
+      return true;
+    }
+  };
+
+  struct pruning_test_p2p : nodetool::p2p_endpoint_stub<cryptonote::cryptonote_connection_context>
+  {
+    using context_t = cryptonote::cryptonote_connection_context;
+    std::vector<context_t*> connections;
+    std::vector<std::pair<boost::uuids::uuid, cryptonote::NOTIFY_REQUEST_GET_OBJECTS::request>> requests;
+    std::vector<cryptonote::NOTIFY_REQUEST_CHAIN::request> chain_requests;
+    bool decoded = true;
+    unsigned int drops = 0;
+
+    void for_each_connection(std::function<bool(context_t&, nodetool::peerid_type, uint32_t)> f) override
+    {
+      for (auto* connection : connections)
+        if (!f(*connection, 0, 0))
+          break;
+    }
+    bool for_connection(const boost::uuids::uuid& id,
+      std::function<bool(context_t&, nodetool::peerid_type, uint32_t)> f) override
+    {
+      for (auto* connection : connections)
+        if (connection->m_connection_id == id)
+          return f(*connection, 0, 0);
+      return false;
+    }
+    bool invoke_notify_to_peer(int command, epee::levin::message_writer message,
+      const epee::net_utils::connection_context_base& context) override
+    {
+      if (command == cryptonote::NOTIFY_REQUEST_GET_OBJECTS::ID)
+      {
+        auto bytes = message.finalize_notify(command);
+        bytes.remove_prefix(sizeof(epee::levin::bucket_head2));
+        cryptonote::NOTIFY_REQUEST_GET_OBJECTS::request request{};
+        decoded &= epee::serialization::load_t_from_binary(request,
+          epee::span<const uint8_t>{bytes.data(), bytes.size()});
+        requests.emplace_back(context.m_connection_id, std::move(request));
+      }
+      else if (command == cryptonote::NOTIFY_REQUEST_CHAIN::ID)
+      {
+        auto bytes = message.finalize_notify(command);
+        bytes.remove_prefix(sizeof(epee::levin::bucket_head2));
+        cryptonote::NOTIFY_REQUEST_CHAIN::request request{};
+        decoded &= epee::serialization::load_t_from_binary(request,
+          epee::span<const uint8_t>{bytes.data(), bytes.size()});
+        chain_requests.push_back(std::move(request));
+      }
+      return true;
+    }
+    bool drop_connection(const epee::net_utils::connection_context_base&) override
+    {
+      ++drops;
+      return true;
+    }
+  };
+
+  struct pruning_test_fixture
+  {
+    pruning_test_core core;
+    pruning_test_p2p p2p;
+    cryptonote::t_cryptonote_protocol_handler<pruning_test_core> handler{core, &p2p};
+    cryptonote::cryptonote_connection_context peer, second_peer;
+
+    pruning_test_fixture()
+    {
+      // Next needed block is on stripe 6; peers retain stripe 7.
+      core.current_height = 2020000;
+      init_peer(peer, 1, 7);
+      init_peer(second_peer, 2, 7);
+      p2p.connections = {&peer, &second_peer};
+    }
+
+    void init_peer(cryptonote::cryptonote_connection_context& context, uint8_t id, uint32_t stripe)
+    {
+      boost::uuids::uuid uuid{};
+      uuid.data[0] = id;
+      set_test_address(context, uuid, MAKE_IPV4_ADDRESS_PORT(203, 0, 113, id, 18080));
+      context.m_state = cryptonote::cryptonote_connection_context::state_synchronizing;
+      context.m_remote_blockchain_height = core.get_target_blockchain_height();
+      context.m_pruning_seed = tools::make_pruning_seed(stripe, CRYPTONOTE_PRUNING_LOG_STRIPES);
+    }
+
+    bool init()
+    {
+      auto vm = make_regtest_options(".");
+      vm.find(cryptonote::arg_sync_pruned_blocks.name)->second = boost::program_options::variable_value(true, false);
+      handler.set_max_out_peers(epee::net_utils::zone::public_, P2P_DEFAULT_CONNECTIONS_COUNT);
+      return handler.init(vm);
+    }
+
+    bool receive_chain(cryptonote::cryptonote_connection_context& context, uint64_t blocks = 100)
+    {
+      cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::request response{};
+      response.start_height = core.current_height - 1;
+      response.total_height = core.get_target_blockchain_height();
+      for (uint64_t height = response.start_height; height <= response.start_height + blocks; ++height)
+        response.m_block_ids.push_back(pruning_test_hash(height));
+      response.m_block_weights.resize(response.m_block_ids.size(), 1000);
+      context.m_expect_height = core.current_height;
+      context.m_expect_response = cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::ID;
+
+      epee::byte_slice blob;
+      if (!epee::serialization::store_t_to_binary(response, blob))
+        return false;
+      epee::byte_stream out;
+      bool handled = false;
+      const int result = handler.handle_invoke_map(true, cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::ID,
+        epee::span<const uint8_t>{blob.data(), blob.size()}, out, context, handled);
+      return handled && result > 0 && p2p.decoded;
+    }
+  };
+}
+
+TEST(cryptonote_protocol_handler, pruned_sync_chain_requests_include_pruned_hashes)
+{
+  for (const bool has_checkpoints : {false, true})
+  {
+    SCOPED_TRACE(has_checkpoints);
+    pruning_test_fixture fixture;
+    fixture.core.weights_end = 0;
+    if (!has_checkpoints)
+      fixture.core.checkpoint_end = 0;
+    ASSERT_TRUE(fixture.init());
+    fixture.peer.m_callback_request_count = 1;
+    fixture.peer.m_last_request_time = boost::posix_time::not_a_date_time;
+    ASSERT_TRUE(fixture.handler.on_callback(fixture.peer));
+    ASSERT_TRUE(fixture.p2p.decoded);
+    ASSERT_EQ(fixture.p2p.chain_requests.size(), 1u);
+    // Clipping hashes can hide a pruned predecessor of the next full block.
+    EXPECT_TRUE(fixture.p2p.chain_requests.front().prune);
+  }
+}
+
+TEST(cryptonote_protocol_handler, pruned_sync_fetches_next_chain_entry_without_weights)
+{
+  pruning_test_fixture fixture;
+  auto& peer = fixture.peer;
+  fixture.p2p.connections = {&peer};
+  fixture.core.current_height = 2023424 - HASH_OF_HASHES_STEP; // Stripe 6.
+  fixture.core.weights_end = fixture.core.current_height;
+  peer.m_pruning_seed = tools::make_pruning_seed(8, CRYPTONOTE_PRUNING_LOG_STRIPES);
+  ASSERT_TRUE(fixture.init());
+
+  // The previous page is consumed. The next chain entry supplies the missing weights.
+  peer.m_expected_heights_start = peer.m_last_response_height = fixture.core.current_height - 1;
+  peer.m_expected_heights = {pruning_test_hash(peer.m_last_response_height)};
+  peer.clear_needed_objects();
+  peer.m_num_requested = 1;
+  peer.m_state = cryptonote::cryptonote_connection_context::state_standby;
+  peer.m_callback_request_count = 1;
+  ASSERT_TRUE(fixture.handler.on_callback(peer));
+  ASSERT_TRUE(fixture.p2p.decoded);
+  EXPECT_EQ(fixture.p2p.drops, 0u);
+  EXPECT_TRUE(fixture.p2p.requests.empty());
+  ASSERT_EQ(fixture.p2p.chain_requests.size(), 1u);
+  EXPECT_TRUE(fixture.p2p.chain_requests.front().prune);
+}
+
+TEST(cryptonote_protocol_handler, pruned_sync_falls_back_to_available_full_data)
+{
+  for (const bool missing_checkpoints : {false, true})
+  {
+    SCOPED_TRACE(missing_checkpoints);
+    pruning_test_fixture fixture;
+    if (missing_checkpoints)
+      fixture.core.checkpoint_end = 0;
+    else
+      fixture.core.weights_end = 0;
+    ASSERT_TRUE(fixture.init());
+    ASSERT_TRUE(fixture.receive_chain(fixture.peer));
+    EXPECT_TRUE(fixture.p2p.requests.empty());
+    EXPECT_EQ(fixture.peer.m_state, cryptonote::cryptonote_connection_context::state_standby);
+    EXPECT_FALSE(fixture.handler.get_block_queue().requested(pruning_test_hash(fixture.core.current_height), fixture.core.current_height));
+
+    fixture.second_peer.m_pruning_seed = tools::make_pruning_seed(6, CRYPTONOTE_PRUNING_LOG_STRIPES);
+    ASSERT_TRUE(fixture.receive_chain(fixture.second_peer));
+    ASSERT_EQ(fixture.p2p.requests.size(), 1u);
+    const auto& request = fixture.p2p.requests.front().second;
+    EXPECT_FALSE(request.prune);
+    ASSERT_FALSE(request.blocks.empty());
+    EXPECT_EQ(request.blocks.front(), pruning_test_hash(fixture.core.current_height));
+    EXPECT_EQ(fixture.p2p.drops, 0u);
+  }
+}
+
+TEST(cryptonote_protocol_handler, pruned_sync_full_span_can_enter_unpruned_tip)
+{
+  pruning_test_fixture fixture;
+  fixture.core.target_height = 106500;
+  fixture.core.current_height = 100999;
+  fixture.peer.m_remote_blockchain_height = fixture.core.target_height;
+  fixture.peer.m_pruning_seed = tools::make_pruning_seed(1, CRYPTONOTE_PRUNING_LOG_STRIPES);
+  ASSERT_TRUE(fixture.init());
+  ASSERT_TRUE(fixture.receive_chain(fixture.peer, 2));
+  ASSERT_EQ(fixture.p2p.requests.size(), 1u);
+  const auto& request = fixture.p2p.requests.front().second;
+  EXPECT_FALSE(request.prune);
+  ASSERT_EQ(request.blocks.size(), 2u);
+  EXPECT_EQ(request.blocks.front(), pruning_test_hash(100999));
+  EXPECT_EQ(request.blocks.back(), pruning_test_hash(101000));
+  EXPECT_EQ(fixture.p2p.drops, 0u);
+}
+
+TEST(cryptonote_protocol_handler, pruned_sync_respects_local_stripe_near_peer_tip)
+{
+  pruning_test_fixture fixture;
+  const uint64_t boundary = 2023424; // First block on stripe 7.
+  fixture.core.current_height = boundary - 1;
+  fixture.core.pruning_seed = tools::make_pruning_seed(7, CRYPTONOTE_PRUNING_LOG_STRIPES);
+  fixture.peer.m_pruning_seed = tools::make_pruning_seed(8, CRYPTONOTE_PRUNING_LOG_STRIPES);
+  fixture.peer.m_remote_blockchain_height = fixture.core.target_height = boundary + HASH_OF_HASHES_STEP;
+  ASSERT_TRUE(fixture.init());
+
+  // A peer still syncing may only have pruned data even near its own tip.
+  ASSERT_TRUE(fixture.receive_chain(fixture.peer, HASH_OF_HASHES_STEP + 1));
+  ASSERT_EQ(fixture.p2p.requests.size(), 1u);
+  const auto& request = fixture.p2p.requests.front().second;
+  EXPECT_TRUE(request.prune);
+  ASSERT_EQ(request.blocks.size(), 1u);
+  EXPECT_EQ(request.blocks.front(), pruning_test_hash(boundary - 1));
+  EXPECT_EQ(fixture.p2p.drops, 0u);
+}
+
+TEST(cryptonote_protocol_handler, pruned_sync_keeps_checkpoint_tip_unpruned)
+{
+  for (const bool inside_tip : {false, true})
+  {
+    SCOPED_TRACE(inside_tip);
+    pruning_test_fixture fixture;
+    // The peer is far ahead, but the last requested block is just before or at the local cutoff.
+    const uint64_t end = fixture.core.current_height + 2;
+    fixture.core.checkpoint_end = end + CRYPTONOTE_PRUNING_TIP_BLOCKS - (inside_tip ? 1 : 0);
+    fixture.core.weights_end = end;
+    fixture.peer.m_pruning_seed = tools::make_pruning_seed(6, CRYPTONOTE_PRUNING_LOG_STRIPES);
+    ASSERT_TRUE(fixture.init());
+    ASSERT_TRUE(fixture.receive_chain(fixture.peer, 2));
+    ASSERT_EQ(fixture.p2p.requests.size(), 1u);
+    const auto& request = fixture.p2p.requests.front().second;
+    ASSERT_EQ(request.blocks.size(), 2u);
+    EXPECT_EQ(request.blocks.back(), pruning_test_hash(end - 1));
+    EXPECT_EQ(request.prune, !inside_tip);
+    EXPECT_EQ(fixture.p2p.drops, 0u);
+  }
+}
+
+TEST(cryptonote_protocol_handler, pruned_sync_page_crosses_checkpoint_cutoff)
+{
+  const size_t count = BLOCKS_SYNCHRONIZING_DEFAULT_COUNT;
+  const uint64_t boundary = 2023424; // First block on stripe 7.
+  for (size_t prefix = 1; prefix < count; ++prefix)
+  {
+    SCOPED_TRACE(prefix);
+    pruning_test_fixture fixture;
+    fixture.core.checkpoint_end = boundary + CRYPTONOTE_PRUNING_STRIPE_SIZE;
+    const uint64_t cutoff = fixture.core.checkpoint_end - CRYPTONOTE_PRUNING_TIP_BLOCKS;
+    fixture.core.current_height = cutoff - prefix;
+    fixture.second_peer.m_pruning_seed = tools::make_pruning_seed(6, CRYPTONOTE_PRUNING_LOG_STRIPES);
+    ASSERT_TRUE(fixture.init());
+
+    // Take the pruned prefix before jumping ahead to the first peer's next full stripe.
+    ASSERT_TRUE(fixture.receive_chain(fixture.peer, boundary + HASH_OF_HASHES_STEP - fixture.core.current_height));
+    ASSERT_EQ(fixture.p2p.requests.size(), 1u);
+    const auto& first = fixture.p2p.requests.front().second;
+    EXPECT_TRUE(first.prune);
+    ASSERT_EQ(first.blocks.size(), prefix);
+    EXPECT_EQ(first.blocks.back(), pruning_test_hash(cutoff - 1));
+
+    ASSERT_TRUE(fixture.receive_chain(fixture.second_peer, count));
+    ASSERT_EQ(fixture.p2p.requests.size(), 2u);
+    const auto& second = fixture.p2p.requests.back().second;
+    EXPECT_FALSE(second.prune);
+    ASSERT_EQ(second.blocks.size(), count - prefix);
+    EXPECT_EQ(second.blocks.front(), pruning_test_hash(cutoff));
+    EXPECT_EQ(fixture.p2p.drops, 0u);
+  }
+}
+
+TEST(cryptonote_protocol_handler, pruned_sync_rechecks_after_requested_prefix)
+{
+  const uint64_t boundary = 2023424; // First block on stripe 7.
+  for (const bool limit_checkpoints : {false, true})
+  {
+    SCOPED_TRACE(limit_checkpoints);
+    pruning_test_fixture fixture;
+    fixture.core.current_height = boundary - BLOCKS_SYNCHRONIZING_DEFAULT_COUNT;
+    if (limit_checkpoints)
+      fixture.core.checkpoint_end = boundary + CRYPTONOTE_PRUNING_TIP_BLOCKS;
+    else
+      fixture.core.weights_end = boundary;
+    fixture.peer.m_pruning_seed = fixture.second_peer.m_pruning_seed =
+      tools::make_pruning_seed(6, CRYPTONOTE_PRUNING_LOG_STRIPES);
+    ASSERT_TRUE(fixture.init());
+
+    // Skipping reserved blocks must not bypass the checkpoint/weight boundary.
+    ASSERT_TRUE(fixture.receive_chain(fixture.peer, BLOCKS_SYNCHRONIZING_DEFAULT_COUNT));
+    ASSERT_EQ(fixture.p2p.requests.size(), 1u);
+    ASSERT_TRUE(fixture.p2p.requests.front().second.prune);
+    ASSERT_TRUE(fixture.handler.get_block_queue().requested(pruning_test_hash(boundary - 1), boundary - 1));
+    ASSERT_TRUE(fixture.receive_chain(fixture.second_peer, 2 * BLOCKS_SYNCHRONIZING_DEFAULT_COUNT));
+
+    EXPECT_FALSE(fixture.handler.get_block_queue().requested(pruning_test_hash(boundary), boundary));
+    for (const auto& entry : fixture.p2p.requests)
+      for (const auto& hash : entry.second.blocks)
+        EXPECT_NE(hash, pruning_test_hash(boundary));
   }
 }
 

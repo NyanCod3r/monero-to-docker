@@ -8760,6 +8760,16 @@ std::string wallet2::save_multisig_tx(multisig_tx_set txs)
 {
   LOG_PRINT_L0("saving " << txs.m_ptx.size() << " multisig transactions");
 
+  for (const auto &ptx: txs.m_ptx)
+    for (const size_t idx: ptx.construction_data.selected_transfers)
+      THROW_WALLET_EXCEPTION_IF(idx >= m_transfers.size(), error::wallet_internal_error,
+        "Multisig transaction references a transfer that is no longer in the wallet");
+
+  // Validate the selected outputs against the current wallet before serializing
+  // anything or clearing their one-time nonces. In particular, a pending
+  // transaction can outlive a reorg that removes its selected transfers.
+  this->sanity_check_pending_tx_set(txs.m_ptx, false, true, std::nullopt, true);
+
   // zero out some data we don't want to share
   for (auto &ptx: txs.m_ptx)
   {
@@ -13026,16 +13036,16 @@ bool wallet2::check_tx_proof(const crypto::hash &txid, const cryptonote::account
 bool wallet2::check_tx_proof(const cryptonote::transaction &tx, const cryptonote::account_public_address &address, bool is_subaddress, const std::string &message, const std::string &sig_str, uint64_t &received) const
 {
   // InProofV1, InProofV2, OutProofV1, OutProofV2
-  const bool is_out = sig_str.substr(0, 3) == "Out";
-  const std::string header = is_out ? sig_str.substr(0,10) : sig_str.substr(0,9);
-  int version = 2; // InProofV2
-  if (is_out && sig_str.substr(8,2) == "V1") version = 1; // OutProofV1
-  else if (is_out) version = 2; // OutProofV2
-  else if (sig_str.substr(7,2) == "V1") version = 1; // InProofV1
-
-  const size_t header_len = header.size();
-  THROW_WALLET_EXCEPTION_IF(sig_str.size() < header_len || sig_str.substr(0, header_len) != header, error::wallet_internal_error,
+  const bool is_out = boost::string_ref{sig_str}.starts_with("Out");
+  const char *const header_v1 = is_out ? "OutProofV1" : "InProofV1";
+  const char *const header_v2 = is_out ? "OutProofV2" : "InProofV2"; // assumes same length as header_v1
+  THROW_WALLET_EXCEPTION_IF(!boost::string_ref{sig_str}.starts_with(header_v1) && !boost::string_ref{sig_str}.starts_with(header_v2), error::wallet_internal_error,
     "Signature header check error");
+  int version = 2; // assume newest version
+  if (boost::string_ref{sig_str}.starts_with(header_v1))
+      version = 1;
+
+  const size_t header_len = std::strlen(header_v1);
 
   // decode base58
   std::vector<crypto::public_key> shared_secret(1);
@@ -15178,6 +15188,8 @@ void wallet2::clear_multisig_k_and_store(const multisig_tx_set &txs)
   {
     for (size_t idx: ptx.construction_data.selected_transfers)
     {
+      THROW_WALLET_EXCEPTION_IF(idx >= m_transfers.size(), error::wallet_internal_error,
+        "Multisig transaction references a transfer that is no longer in the wallet");
       std::vector<rct::key> &multisig_k = m_transfers[idx].m_multisig_k;
       if (multisig_k.empty())
         continue;
